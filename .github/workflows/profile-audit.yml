@@ -18,7 +18,8 @@ concurrency:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Five sequential requests can each take up to 130 seconds.
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -30,4 +31,6 @@ jobs:
       - name: Run audit regression tests
         run: python -m unittest discover -s tests -v
       - name: Verify safety, links, public evidence, and release metadata
+        env:
+          PROFILE_AUDIT_TOKEN: ${{ github.token }}
         run: python scripts/audit_profile.py

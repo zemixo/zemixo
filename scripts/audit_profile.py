@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -18,6 +19,7 @@ GITHUB_REPOS = (
     "apple-presubmit-audit",
     "claude-agent-ledger",
 )
+GITHUB_API = "https://api.github.com/repos/zemixo/"
 SURFACES = (
     ("https://tinyweblab.com", "未完待续"),
 )
@@ -41,38 +43,54 @@ class Audit:
         print(f"PASS: {message}")
 
 
-def request_bytes(url: str) -> bytes:
+class RequestError(RuntimeError):
+    """Request diagnostics safe to include in the public audit log."""
+
+
+def request_bytes(url: str, *, github_token: str = "") -> bytes:
+    headers = None
+    options = ["--location"]
+    if github_token:
+        if url not in {GITHUB_API + name for name in GITHUB_REPOS}:
+            raise RequestError("unexpected GitHub API destination")
+        # Keep credentials out of process arguments and never follow redirects.
+        options = ["--header", "@-"]
+        headers = f"Authorization: Bearer {github_token}\n".encode()
+
     try:
-        return _request_bytes(url)
+        result = subprocess.run(
+            [
+                "curl",
+                "--disable",
+                "--silent",
+                "--fail",
+                "--write-out",
+                "%{stderr}%{http_code}",
+                *options,
+                "--retry",
+                "3",
+                "--retry-all-errors",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "30",
+                "--user-agent",
+                USER_AGENT,
+                url,
+            ],
+            input=headers,
+            capture_output=True,
+            check=False,
+            timeout=130,
+        )
     except (subprocess.TimeoutExpired, OSError) as error:
-        raise RuntimeError(f"request could not complete: {type(error).__name__}") from error
+        raise RequestError(type(error).__name__) from error
 
-
-def _request_bytes(url: str) -> bytes:
-    result = subprocess.run(
-        [
-            "curl",
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--location",
-            "--retry",
-            "3",
-            "--retry-all-errors",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "30",
-            "--user-agent",
-            USER_AGENT,
-            url,
-        ],
-        capture_output=True,
-        check=False,
-        timeout=130,
-    )
-    if result.returncode != 0:
-        raise RuntimeError("request failed")
+    # Never include arbitrary response bodies, URLs, or curl diagnostics.
+    status = result.stderr.strip()
+    if result.returncode or not re.fullmatch(rb"2[0-9]{2}", status):
+        code = status.decode() if re.fullmatch(rb"[0-9]{3}", status) else "unknown"
+        raise RequestError(f"HTTP {code}, curl exit {result.returncode}")
     return result.stdout
 
 
@@ -80,8 +98,8 @@ def request_text(url: str) -> str:
     return request_bytes(url).decode("utf-8", errors="replace")
 
 
-def request_json(url: str) -> object:
-    return json.loads(request_bytes(url))
+def request_json(url: str, *, github_token: str = "") -> object:
+    return json.loads(request_bytes(url, github_token=github_token))
 
 
 def normalized_url(url: str) -> str:
@@ -180,32 +198,20 @@ def audit_surfaces(audit: Audit) -> None:
             continue
         audit.pass_(f"{url} is reachable and identifies the intended surface")
 
-def audit_github_repositories(audit: Audit) -> None:
-    try:
-        payload = request_json(
-            "https://api.github.com/users/zemixo/repos?"
-            + urllib.parse.urlencode(
-                {"per_page": 100, "type": "owner", "sort": "updated"}
-            )
-        )
-    except (RuntimeError, ValueError) as error:
-        audit.fail(
-            "GitHub repository metadata could not be verified "
-            f"({type(error).__name__})"
-        )
-        return
 
-    if not isinstance(payload, list):
-        audit.fail("GitHub returned unexpected repository metadata")
-        return
-    repositories = {
-        repo.get("name"): repo for repo in payload if isinstance(repo, dict)
-    }
-
+def audit_github_repositories(audit: Audit, github_token: str = "") -> None:
     for name in GITHUB_REPOS:
-        repo = repositories.get(name)
-        if repo is None:
-            audit.fail(f"{name} is missing from the public repository list")
+        try:
+            repo = request_json(GITHUB_API + name, github_token=github_token)
+        except RequestError as error:
+            audit.fail(f"{name}: GitHub metadata request failed ({error})")
+            continue
+        except ValueError:
+            audit.fail(f"{name}: invalid GitHub metadata")
+            continue
+
+        if not isinstance(repo, dict) or repo.get("full_name") != f"zemixo/{name}":
+            audit.fail(f"{name}: unexpected GitHub repository identity")
             continue
 
         problems = []
@@ -357,12 +363,13 @@ def audit_sensitive_material(audit: Audit) -> None:
 
 
 def main() -> int:
+    github_token = os.environ.pop("PROFILE_AUDIT_TOKEN", "")
     audit = Audit()
     audit_sensitive_material(audit)
     audit_profile_links(audit)
     audit_profile_identity(audit)
     audit_surfaces(audit)
-    audit_github_repositories(audit)
+    audit_github_repositories(audit, github_token)
     audit_package(audit)
 
     if audit.failures:
