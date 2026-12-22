@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import subprocess
 import tempfile
 import unittest
@@ -133,6 +134,98 @@ class ProfileAuditTests(unittest.TestCase):
         with patch.object(audit_profile, "request_text", side_effect=RuntimeError):
             audit_profile.audit_surfaces(result)
         self.assertEqual(len(result.failures), 1)
+
+    def repository(self, name, **changes):
+        repo = {
+            "full_name": f"zemixo/{name}", "private": False, "fork": False,
+            "archived": False, "description": "Example", "default_branch": "main",
+        }
+        return {**repo, **changes}
+
+    def test_repository_metadata_is_checked_by_full_name(self):
+        audit = audit_profile.Audit()
+        names = audit_profile.GITHUB_REPOS
+        with patch.object(audit_profile, "request_json", side_effect=[
+            self.repository(name) for name in names
+        ]) as request:
+            audit_profile.audit_github_repositories(audit)
+        self.assertEqual(audit.failures, [])
+        self.assertEqual(
+            [call.args[0] for call in request.call_args_list],
+            [f"https://api.github.com/repos/zemixo/{name}" for name in names],
+        )
+
+    def test_repository_checks_reject_wrong_or_ineligible_repositories(self):
+        first, second = audit_profile.GITHUB_REPOS
+        for changes in (
+            {"full_name": f"another/{first}"}, {"private": True}, {"fork": True},
+            {"archived": True}, {"description": ""}, {"default_branch": "other"},
+        ):
+            with self.subTest(changes=changes):
+                audit = audit_profile.Audit()
+                with patch.object(audit_profile, "request_json", side_effect=[
+                    self.repository(first, **changes), self.repository(second)
+                ]):
+                    audit_profile.audit_github_repositories(audit)
+                self.assertEqual(len(audit.failures), 1)
+                self.assertIn(first, audit.failures[0])
+
+    def test_failed_github_request_reports_status_and_continues(self):
+        first, second = audit_profile.GITHUB_REPOS
+        failed = subprocess.CompletedProcess([], 22, b"private response", b"403")
+        success = subprocess.CompletedProcess(
+            [], 0, json.dumps(self.repository(second)).encode(), b"200"
+        )
+        audit = audit_profile.Audit()
+        with patch.object(audit_profile.subprocess, "run", side_effect=[
+            failed, success
+        ]) as curl:
+            audit_profile.audit_github_repositories(audit, "test-token")
+        self.assertEqual(curl.call_count, 2)
+        self.assertEqual(len(audit.failures), 1)
+        self.assertIn(first, audit.failures[0])
+        self.assertIn("HTTP 403", audit.failures[0])
+        self.assertIn("curl exit 22", audit.failures[0])
+        self.assertIn(second, self.output.getvalue())
+        self.assertNotIn("private response", self.output.getvalue())
+        self.assertNotIn("test-token", self.output.getvalue())
+
+    def test_github_token_is_sent_only_on_stdin_without_redirects(self):
+        response = subprocess.CompletedProcess([], 0, b"{}", b"200")
+        with patch.object(audit_profile.subprocess, "run", return_value=response) as curl:
+            audit_profile.audit_github_repositories(audit_profile.Audit(), "test-token")
+            for call in curl.call_args_list:
+                args = call.args[0]
+                self.assertEqual(args[1], "--disable")
+                self.assertIn("@-", args)
+                self.assertNotIn("--location", args)
+                self.assertNotIn("test-token", " ".join(args))
+                self.assertEqual(call.kwargs["input"], b"Authorization: Bearer test-token\n")
+            curl.reset_mock()
+            audit_profile.request_bytes("https://tinyweblab.com")
+            self.assertNotIn("test-token", str(curl.call_args))
+            self.assertNotIn("@-", curl.call_args.args[0])
+
+    def test_token_cannot_be_sent_to_unreviewed_destinations(self):
+        with patch.object(audit_profile.subprocess, "run") as curl:
+            for url in (
+                "https://api.github.com.example.org/repos/zemixo/claude-agent-ledger",
+                "https://api.github.com/repos/other/claude-agent-ledger",
+                "https://registry.npmjs.org/claude-agent-ledger/latest",
+            ):
+                with self.subTest(url=url), self.assertRaises(audit_profile.RequestError):
+                    audit_profile.request_bytes(url, github_token="test-token")
+            curl.assert_not_called()
+
+    def test_redirect_and_non_numeric_diagnostics_fail_safely(self):
+        for status in (b"301", b"private diagnostics"):
+            with self.subTest(status=status):
+                response = subprocess.CompletedProcess([], 0, b"private body", status)
+                with patch.object(audit_profile.subprocess, "run", return_value=response):
+                    audit = audit_profile.Audit()
+                    audit_profile.audit_github_repositories(audit, "test-token")
+                self.assertEqual(len(audit.failures), len(audit_profile.GITHUB_REPOS))
+                self.assertNotIn("private", self.output.getvalue())
 
     def package(self, payloads):
         result = audit_profile.Audit()
